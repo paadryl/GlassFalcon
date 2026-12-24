@@ -19,3 +19,4 @@ dependencyResolutionManagement {
 rootProject.name = "GlassFalcon"
 include(":app")
 include(":sdk")
+include(":copilot")
