@@ -7,6 +7,13 @@
 
 package dev.glassfalcon.core
 
+import android.os.SystemClock
+import android.speech.SpeechRecognizer
+import dev.glassfalcon.copilot.CopilotCoordinator
+import dev.glassfalcon.copilot.CopilotReply
+import dev.glassfalcon.copilot.FlightStatusAgent
+import dev.glassfalcon.copilot.LiveTelemetry
+import dev.glassfalcon.copilot.InputSession
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -40,14 +47,14 @@ data class AppState(
     // Off by default, the co-pilot only ever activates once the pilot explicitly opts in
     // from Settings → Local & LLM. RULE_BASED speaks only fixed, pre-written callouts (battery/
     // GPS/warnings/airspace) via TTS, no LLM involved at all. LOCAL adds PTT Q&A, camera vision,
-    // and drone-action dispatch, all backed by on-device Gemma (see GemmaEngine.kt) — no cloud.
+    // with advisory-only on-device Gemma. NILA_PL is a Polish offline, read-only agent.
     val copilotMode: CopilotMode = CopilotMode.OFF,
     // On by default, lets a pilot who doesn't want the capture button on the flight HUD at
     // all turn it off from Settings → Camera, rather than just ignoring it.
     val captureButtonEnabled: Boolean = true,
 )
 
-enum class CopilotMode { OFF, RULE_BASED, LOCAL }
+enum class CopilotMode { OFF, RULE_BASED, LOCAL, NILA_PL }
 
 /** Preflight system check status. Displayed in HUD as color-coded indicators before takeoff. */
 enum class CheckStatus { PASS, WARN, FAIL, SKIP }
@@ -105,6 +112,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // GO4-parity unlock. The expert override above is the only thing that re-enables writes.
     val duml    = DumlConnection().apply { minimalUnlockMode = !_configWritesAllowed.value }
     val decoder = TelemetryDecoder()
+    private val nilaTelemetry = LiveTelemetry()
+    private val nilaCoordinator = CopilotCoordinator()
     val video   = VideoDecoder()
     private val videoListener: (ByteArray) -> Unit = { video.onVideoPayload(it) }
 
@@ -267,7 +276,9 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     private fun fireButtonAction(action: RcButtonAction, pressed: Boolean) {
         when (action) {
             RcButtonAction.NONE -> {}
-            RcButtonAction.PUSH_TO_TALK -> if (pressed) startCoPilotListening() else stopCoPilotListening()
+            RcButtonAction.PUSH_TO_TALK -> viewModelScope.launch(Dispatchers.Main.immediate) {
+                if (pressed) startCoPilotListening() else stopCoPilotListening()
+            }
             RcButtonAction.TOGGLE_LANDING_LIGHT -> if (pressed) setLed(if (_ledMode.value == 0) 1 else 0)
             RcButtonAction.RETURN_HOME -> if (pressed) sendRth()
             RcButtonAction.TAKE_PHOTO -> if (pressed) capturePhoto()
@@ -334,6 +345,7 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         // all collapse to the single local-Gemma mode; OFF/RULE_BASED carry over unchanged.
         val mode = when (aiPrefs.getString("copilot_mode", CopilotMode.OFF.name)) {
             CopilotMode.RULE_BASED.name -> CopilotMode.RULE_BASED
+            CopilotMode.NILA_PL.name -> CopilotMode.NILA_PL
             CopilotMode.OFF.name -> CopilotMode.OFF
             else -> CopilotMode.LOCAL   // LOCAL, or any legacy AI_ASSISTED/GEMINI_CLOUD/HYBRID value
         }
@@ -700,6 +712,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         duml.addListener { frame ->
             val now = System.currentTimeMillis()
             lastAnyFrameMs = now
+            // The Nila adapter accepts only current-connection, validated read-only telemetry.
+            acceptNilaTelemetry(frame)
             decoder.feed(frame)
             flightDump.record(frame.cmdSet, frame.cmdId, frame.raw, outbound = false)
             if (frame.cmdSet == 0x03 && frame.cmdId == 0x43) {
@@ -1273,7 +1287,7 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             // PTT Q&A is mode-gated further down. Off by default, opt in from Settings →
             // Local & LLM. Gated here (not just inside speak()) so a disabled co-pilot does
             // zero extra work too, not merely stays silent.
-            if (_app.value.copilotMode != CopilotMode.OFF) {
+            if (_app.value.copilotMode == CopilotMode.RULE_BASED || _app.value.copilotMode == CopilotMode.LOCAL) {
                 // Warnings are now spoken by the categorised VoiceAnnouncer path above (so they
                 // work with or without the co-pilot and are individually mutable). The co-pilot
                 // block keeps only its own extra transition callouts.
@@ -1309,7 +1323,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     @Volatile private var lastAirspaceCheckMs = 0L
     @Volatile private var lastCameraPollMs = 0L
     private var tts: android.speech.tts.TextToSpeech? = null
-    private var speechRecognizer: android.speech.SpeechRecognizer? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private val inputSession = InputSession()
+    private var speechTimeout: Job? = null
+    private var answerGeneration = 0L
+    private var nilaSpeech: NilaSpeech? = null
 
     private val _coPilotListening = MutableStateFlow(false)
     val coPilotListening: StateFlow<Boolean> = _coPilotListening
@@ -1333,14 +1351,25 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
      * goes through this one path so the debug log always has a full transcript. */
     fun speak(text: String) {
         if (text.isBlank()) return
+        cancelCoPilotListening()
+        nilaSpeech?.stop()
         ttsEngine().speak(text, android.speech.tts.TextToSpeech.QUEUE_ADD, null, null)
         log("Co-pilot: $text")
     }
 
     fun setCopilotMode(mode: CopilotMode) {
+        if (_app.value.copilotMode != mode) {
+            cancelCoPilotListening()
+            answerGeneration++
+            _coPilotThinking.value = false
+            _coPilotAnswer.value = ""
+            _coPilotTranscript.value = ""
+            nilaSpeech?.stop()
+            tts?.stop()
+        }
         aiPrefs.edit().putString("copilot_mode", mode.name).apply()
         _app.value = _app.value.copy(copilotMode = mode)
-        if (mode == CopilotMode.OFF) { stopCoPilotListening() }
+        if (mode == CopilotMode.NILA_PL && nilaSpeech == null) nilaSpeech = NilaSpeech(GlassFalconApp.ctx)
         if (mode == CopilotMode.LOCAL && localAiSupported) viewModelScope.launch { ensureGemmaReady() }
         log("Co-pilot mode → $mode")
     }
@@ -1370,127 +1399,189 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             .isSuccess
     }
 
-    /** Push-to-talk: call on button-down. Caller (MainActivity) is responsible for having
-     * already obtained RECORD_AUDIO permission, this fails soft (logs, no-op) without it
-     * rather than crashing on a SecurityException. */
+    /** Main-thread PTT. Nila never falls back to a potentially network-based recognizer. */
     fun startCoPilotListening() {
-        // PTT Q&A only exists in LOCAL (Gemma) mode, plain "Co-Pilot" mode is fixed TTS
-        // callouts only, no LLM, by design (see CopilotMode doc comment).
-        if (_app.value.copilotMode != CopilotMode.LOCAL) {
-            log("Local AI co-pilot is off, enable it in Settings → Local & LLM"); return
-        }
-        if (_coPilotListening.value) return
-        val ctx = GlassFalconApp.ctx
-        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(ctx)) {
-            log("Co-pilot: speech recognition not available on this device")
+        val mode = _app.value.copilotMode
+        if (mode != CopilotMode.LOCAL && mode != CopilotMode.NILA_PL) return
+        if (speechRecognizer != null || _coPilotThinking.value) return
+        val pl = mode == CopilotMode.NILA_PL
+        if (nilaSpeech?.isSpeaking() == true || tts?.isSpeaking == true || voice.isSpeaking()) {
+            _coPilotAnswer.value = if (pl) "Poczekaj, aż zakończy się komunikat." else "Wait for the announcement to finish."
             return
         }
-        val recognizer = speechRecognizer ?: android.speech.SpeechRecognizer.createSpeechRecognizer(ctx).also { speechRecognizer = it }
+        val ctx = GlassFalconApp.ctx
+        val available = if (pl) android.os.Build.VERSION.SDK_INT >= 31 &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) else SpeechRecognizer.isRecognitionAvailable(ctx)
+        if (!available) {
+            _coPilotAnswer.value = if (pl) "Brak rozpoznawania mowy offline. Użyj klawiatury." else "Speech recognition unavailable."
+            return
+        }
+        val recognizer = runCatching {
+            if (pl && android.os.Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
+            else SpeechRecognizer.createSpeechRecognizer(ctx)
+        }.getOrElse {
+            _coPilotAnswer.value = if (pl) "Nie można uruchomić mikrofonu. Użyj klawiatury." else "Microphone unavailable."
+            return
+        }
+        speechRecognizer = recognizer
+        val id = inputSession.begin()
+        val epoch = duml.connectionGeneration
+        val host = _app.value.host
         val intent = android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            if (pl) {
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
+                putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
         }
         _coPilotTranscript.value = ""
         _coPilotAnswer.value = ""
         _coPilotListening.value = true
+        fun valid() = inputSession.active(id) && _app.value.copilotMode == mode &&
+            duml.connectionGeneration == epoch && _app.value.host == host
+        fun finish(): Boolean {
+            if (!inputSession.finish(id)) return false
+            speechTimeout?.cancel(); speechTimeout = null
+            _coPilotListening.value = false
+            speechRecognizer = null
+            runCatching { recognizer.destroy() }
+            return true
+        }
         recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
             override fun onResults(results: android.os.Bundle) {
-                _coPilotListening.value = false
-                val text = results.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                val accepted = valid() && !voice.isSpeaking() && nilaSpeech?.isSpeaking() != true && tts?.isSpeaking != true
+                if (!finish() || !accepted) return
+                val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 _coPilotTranscript.value = text
                 if (text.isNotBlank()) askCoPilot(text)
             }
             override fun onPartialResults(partial: android.os.Bundle) {
-                partial.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let {
+                if (valid()) partial.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let {
                     _coPilotTranscript.value = it
                 }
             }
             override fun onError(error: Int) {
-                _coPilotListening.value = false
-                log("Co-pilot: didn't catch that (error $error)")
+                val accepted = valid()
+                if (finish() && accepted) _coPilotAnswer.value =
+                    if (pl) "Nie rozpoznano mowy offline ($error). Spróbuj ponownie lub wpisz polecenie." else "Speech recognition error ($error)."
             }
             override fun onReadyForSpeech(params: android.os.Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() { if (valid()) _coPilotListening.value = false }
             override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
         })
         try {
             recognizer.startListening(intent)
-        } catch (e: SecurityException) {
-            _coPilotListening.value = false
-            log("Co-pilot: microphone permission not granted")
+            speechTimeout = viewModelScope.launch {
+                delay(20_000)
+                if (inputSession.active(id)) {
+                    cancelCoPilotListening()
+                    _coPilotAnswer.value = if (pl) "Zakończono nasłuch. Spróbuj ponownie." else "Listening timed out."
+                }
+            }
+        } catch (_: Exception) {
+            cancelCoPilotListening()
+            _coPilotAnswer.value = if (pl) "Mikrofon niedostępny. Sprawdź uprawnienia." else "Microphone unavailable."
         }
     }
 
-    /** Push-to-talk: call on button-up. */
+    /** Release requests final results; cancellation discards all callbacks. */
     fun stopCoPilotListening() {
-        speechRecognizer?.stopListening()
+        if (speechRecognizer != null && _coPilotListening.value) {
+            runCatching { speechRecognizer?.stopListening() }.onFailure { cancelCoPilotListening() }
+        }
         _coPilotListening.value = false
     }
 
-    /** The drone's "feelings", a compact natural-language snapshot of everything the copilot
-     * should be aware of: motion, power, GPS quality, attitude, wind/gusts, obstacles, mode, and
-     * any active warnings. Fed to Gemma each time it's asked, so its answers are grounded in the
-     * live aircraft state rather than generic knowledge. */
-    fun buildFlightContext(): String {
-        val d = drone.value
-        val home = homePoint.value
-        val homeDistM = if (home != null && d.hasGpsFix) haversineM(home, d.lat to d.lon) else null
-        val w = _weather.value
-        val ob = decoder.obstacle.value
-        return buildString {
-            append(if (d.inAir) "Airborne. " else "On the ground. ")
-            append("Altitude ${"%.0f".format(d.altRel)}m AGL, speed ${"%.1f".format(d.speed)}m/s, climb ${"%.1f".format(-d.vz)}m/s. ")
-            append("Battery ${d.battPct}%")
-            if (d.battMv > 0) append(" (${"%.1f".format(d.battMv / 1000f)}V)")
-            d.battTempC?.let { append(", ${it.toInt()}°C") }
-            append(". ")
-            append(if (d.hasGpsFix) "GPS locked with ${d.gpsSats} satellites. " else "No GPS fix. ")
-            homeDistM?.let { append("Home is ${"%.0f".format(it)}m away. ") }
-            append("Heading ${d.yaw.toInt()}°, pitch ${d.pitch.toInt()}°, roll ${d.roll.toInt()}°. ")
-            w?.let {
-                val compass = arrayOf("N","NE","E","SE","S","SW","W","NW")[
-                    ((it.windFromDeg / 45f).toInt() % 8 + 8) % 8]
-                append("Wind ${it.windMps.toInt()}m/s from the $compass")
-                it.windGustMps?.let { g -> append(" gusting ${g.toInt()}m/s") }
-                append(" (aircraft rated to ~10.7m/s). ")
-                append("Conditions ${it.conditionText}")
-                append(", ${it.tempC.toInt()}°C")
-                it.humidityPct?.let { h -> append(", ${h}% humidity") }
-                it.cloudPct?.let { c -> append(", ${c}% cloud") }
-                it.precipMm?.takeIf { p -> p > 0f }?.let { p -> append(", precip ${"%.1f".format(p)}mm/h") }
-                it.visibilityM?.let { v -> append(", visibility ${(v / 1000f).let { km -> "%.1f".format(km) }}km") }
-                append(". ")
-                if (it.isHazardous) append("WEATHER HAZARD: conditions are marginal/unsafe for a small drone, advise caution or landing. ")
-            }
-            ob.frontClosest?.let { append("Obstacle ahead at ${it}cm. ") }
-            ob.backClosest?.let { append("Obstacle behind at ${it}cm. ") }
-            if (warnings.value.isNotEmpty()) append("WARNINGS: ${warnings.value.joinToString("; ")}. ")
+    fun cancelCoPilotListening() {
+        inputSession.cancel()
+        speechTimeout?.cancel(); speechTimeout = null
+        val recognizer = speechRecognizer
+        speechRecognizer = null
+        _coPilotListening.value = false
+        runCatching { recognizer?.cancel() }
+        runCatching { recognizer?.destroy() }
+    }
+
+    private fun acceptNilaTelemetry(frame: DumlFrame) {
+        if (frame.isAck || frame.connectionGeneration != duml.connectionGeneration ||
+            !duml.isConnected || (frame.cmdSet != 0x03 || frame.cmdId != 0x43) &&
+            (frame.cmdSet != 0x0d || frame.cmdId != 0x02)) return
+        if (frame.cmdSet == 0x03 && (frame.src and 0x1f) != DumlConnection.FC) return
+        val raw = frame.raw
+        if (raw.size < 13 || crc8(raw.copyOfRange(0, 3)) != (raw[3].toInt() and 0xff)) return
+        val tail = (raw[raw.lastIndex - 1].toInt() and 0xff) or ((raw.last().toInt() and 0xff) shl 8)
+        if (crc16(raw.copyOf(raw.size - 2)) != tail) return
+        nilaTelemetry.accept(frame.connectionGeneration, SystemClock.elapsedRealtime(), frame.cmdSet, frame.cmdId, frame.payload)
+    }
+
+    private fun nilaSnapshot(now: Long) = nilaTelemetry.snapshot(
+        duml.connectionGeneration, now, duml.isConnected && _app.value.connected, _app.value.host == "preview"
+    )
+
+    private fun answerNila(question: String) {
+        val now = SystemClock.elapsedRealtime()
+        val snapshot = nilaSnapshot(now)
+        val reply = nilaCoordinator.submitPilotText(question, snapshot, now)
+        val text = when (reply) {
+            is CopilotReply.Report -> reply.text
+            is CopilotReply.Diagnosis -> reply.text
+            is CopilotReply.Preview -> reply.text
+            is CopilotReply.Unrecognized -> reply.text
         }
+        val isReport = reply is CopilotReply.Report || reply is CopilotReply.Diagnosis
+        val prefix = when {
+            !isReport || snapshot.source == dev.glassfalcon.copilot.DataSource.SIMULATION -> ""
+            snapshot.connected -> "Odczyt w chwili pytania (dane do 3 s). "
+            duml.isConnected -> "Transport otwarty, brak świeżej telemetrii drona. "
+            else -> ""
+        }
+        _coPilotAnswer.value = prefix + text
+        // Text is always available, even if an offline Polish speech engine isn't installed.
+        if (voice.isSpeaking()) return
+        if (nilaSpeech == null) nilaSpeech = NilaSpeech(GlassFalconApp.ctx)
+        nilaSpeech?.speak(prefix + text)
+    }
+
+    /** Advisory-only model context; unknown fields must stay unknown. */
+    fun buildFlightContext(): String {
+        val now = SystemClock.elapsedRealtime()
+        return FlightStatusAgent().report(nilaSnapshot(now), now).text
     }
 
     fun askCoPilot(question: String) {
-        if (!requireLocalCopilot()) return
+        if (_app.value.copilotMode == CopilotMode.NILA_PL) {
+            cancelCoPilotListening()
+            answerNila(question)
+            return
+        }
+        if (!requireLocalCopilot() || _coPilotThinking.value) return
+        cancelCoPilotListening()
+        val generation = ++answerGeneration
         _coPilotThinking.value = true
         viewModelScope.launch {
             val context = buildFlightContext()
             if (!ensureGemmaReady()) {
+                if (generation != answerGeneration) return@launch
                 _coPilotThinking.value = false
                 _coPilotAnswer.value = "Gemma model isn't downloaded yet. Download it in Settings → Local & LLM."
                 return@launch
             }
             val result = runCatching { GemmaEngine.ask(question, context) }
+            if (generation != answerGeneration || _app.value.copilotMode != CopilotMode.LOCAL) return@launch
             _coPilotThinking.value = false
             emitCoPilotResult(result)
         }
     }
 
-    /** Vision co-pilot: grabs the current live camera frame and asks Gemma about it. Same answer/
-     *  action plumbing as [askCoPilot], just with an image attached. */
+    /** Vision co-pilot: advisory-only answer about a camera frame, never a command. */
     fun askCoPilotVision(question: String) {
-        if (!requireLocalCopilot()) return
+        if (!requireLocalCopilot() || _coPilotThinking.value) return
+        cancelCoPilotListening()
+        val generation = ++answerGeneration
         val frame = captureFrame()
         if (frame == null) {
             _coPilotAnswer.value = "No live camera frame to look at right now."
@@ -1500,12 +1591,14 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         viewModelScope.launch {
             val context = buildFlightContext()
             if (!ensureGemmaReady()) {
+                if (generation != answerGeneration) return@launch
                 _coPilotThinking.value = false
                 _coPilotAnswer.value = "Gemma model isn't downloaded yet. Download it in Settings → Local & LLM."
                 return@launch
             }
             val q = question.ifBlank { "What do you see in this camera view? Note anything a pilot should know about." }
             val result = runCatching { GemmaEngine.askWithImage(q, context, frame) }
+            if (generation != answerGeneration || _app.value.copilotMode != CopilotMode.LOCAL) return@launch
             _coPilotThinking.value = false
             emitCoPilotResult(result)
         }
@@ -1528,8 +1621,7 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     private fun emitCoPilotResult(result: Result<GemmaEngine.Result>) {
         result.onSuccess { r ->
             if (r.action != null) {
-                _coPilotAnswer.value = "▶ ${r.action.name.replace('_', ' ')}"
-                fireCoPilotAction(r.action)
+                _coPilotAnswer.value = "Action not sent. Use the manual controls."
             } else {
                 _coPilotAnswer.value = r.text
                 speak(r.text)
@@ -1555,23 +1647,6 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         return runCatching { tv.getBitmap(768, 432) }.getOrNull()
     }
 
-    private fun fireCoPilotAction(action: GemmaEngine.DroneAction) {
-        speak("On it")
-        when (action) {
-            GemmaEngine.DroneAction.RETURN_HOME -> sendRth()
-            GemmaEngine.DroneAction.TAKE_PHOTO -> capturePhoto()
-            GemmaEngine.DroneAction.TOGGLE_RECORD -> toggleRecord()
-            // Real toggle, not always-on, mirror the RC-button behaviour so "turn the light off"
-            // actually turns it off. (Was hardwired setLed(1).)
-            GemmaEngine.DroneAction.TOGGLE_LANDING_LIGHT -> setLed(if (_ledMode.value == 0) 1 else 0)
-            // Zoom is a continuous command, pulse it for ~1.2 s per AI "zoom" step (no-op on Pro).
-            GemmaEngine.DroneAction.ZOOM_IN -> viewModelScope.launch { zoomStart(true); delay(1200); zoomStop() }
-            GemmaEngine.DroneAction.ZOOM_OUT -> viewModelScope.launch { zoomStart(false); delay(1200); zoomStop() }
-            GemmaEngine.DroneAction.CENTER_GIMBAL -> gimbalForward()
-            GemmaEngine.DroneAction.STATUS_REPORT -> announceStatus()
-        }
-    }
-
     private fun haversineM(a: Pair<Double, Double>, b: Pair<Double, Double>): Double {
         val r = 6371000.0
         val dLat = Math.toRadians(b.first - a.first)
@@ -1593,7 +1668,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         flightDump.stop()   // flush + finalize the encrypted .gfd (raw .bin needs no finalize)
         video.stop()
         tts?.shutdown()
-        speechRecognizer?.destroy()
+        cancelCoPilotListening()
+        nilaSpeech?.close()
         GemmaEngine.close()
         sensorManager.unregisterListener(ambientTempListener)
         mediaActionSound.release()
@@ -1637,6 +1713,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // ── Connection ────────────────────────────────────────────────────────────
 
     fun connect(host: String, port: Int = 10000) {
+        cancelCoPilotListening()
+        answerGeneration++
+        _coPilotThinking.value = false
+        _coPilotAnswer.value = ""
+        nilaSpeech?.stop()
         appPresenceSignalSent = false
         _app.value = _app.value.copy(host = host, port = port)
         log("Connecting to $host:$port …")
@@ -1656,6 +1737,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun connectUsb(device: UsbDevice, manager: UsbManager) {
+        cancelCoPilotListening()
+        answerGeneration++
+        _coPilotThinking.value = false
+        _coPilotAnswer.value = ""
+        nilaSpeech?.stop()
         appPresenceSignalSent = false
         val name = device.productName ?: "device"
         log("USB: opening $name …")
@@ -1694,6 +1780,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun connectAccessory(accessory: UsbAccessory, manager: UsbManager) {
+        cancelCoPilotListening()
+        answerGeneration++
+        _coPilotThinking.value = false
+        _coPilotAnswer.value = ""
+        nilaSpeech?.stop()
         appPresenceSignalSent = false
         val name = "${accessory.manufacturer} ${accessory.model}"
         log("AOA: opening $name …")
@@ -1719,6 +1810,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
      * monitorLinkAndWarnings's CONTROLLER ONLY branch), since no telemetry frames ever arrive
      * either way. */
     fun enterPreviewMode() {
+        cancelCoPilotListening()
+        answerGeneration++
+        _coPilotThinking.value = false
+        _coPilotAnswer.value = ""
+        nilaSpeech?.stop()
         _app.value = _app.value.copy(connected = true, host = "preview")
         // A sample obstacle so the radar + its warning-color bleed into the frame bands are visible
         // in the hardware-free HUD preview. Left/right halves differ so the lean is visible too:
@@ -1798,6 +1894,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun disconnect() {
+        cancelCoPilotListening()
+        answerGeneration++
+        _coPilotThinking.value = false
+        _coPilotAnswer.value = ""
+        nilaSpeech?.stop()
         stopVirtualRc()
         mission.abort()
         activeTrack.stop()
@@ -2162,7 +2263,12 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // Spoken flight-event callouts through the phone speaker (like DJI GO 4's voice). Toggle in
     // Settings. Event transitions are announced from monitorLinkAndWarnings; explicit commands
     // announce here.
-    val voice = VoiceAnnouncer(GlassFalconApp.ctx)
+    val voice = VoiceAnnouncer(GlassFalconApp.ctx).also { announcer ->
+        announcer.beforeSpeech = { viewModelScope.launch(Dispatchers.Main.immediate) {
+            cancelCoPilotListening()
+            nilaSpeech?.stop()
+        } }
+    }
     @Volatile private var voxInAir = false
     @Volatile private var voxGps = false
     @Volatile private var voxBattLand = false

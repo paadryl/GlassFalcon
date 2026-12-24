@@ -7,6 +7,12 @@
 
 package dev.glassfalcon.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,7 +56,7 @@ fun AiSettingsScreen(vm: FlightViewModel) {
         Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Voice Co-Pilot", color = TextSec, fontSize = 11.sp)
-                Text("Off by default. Fully on-device, no cloud, no API keys. Pick one:", color = TextSec, fontSize = 10.sp)
+                Text("Domyślnie wyłączony. Wybierz tryb kopilota:", color = TextSec, fontSize = 10.sp)
 
                 CopilotModeRow(
                     selected = app.copilotMode == CopilotMode.OFF,
@@ -63,9 +69,15 @@ fun AiSettingsScreen(vm: FlightViewModel) {
                     onClick = { vm.setCopilotMode(CopilotMode.RULE_BASED) },
                 )
                 CopilotModeRow(
+                    selected = app.copilotMode == CopilotMode.NILA_PL,
+                    title = "Nila · Polski kopilot",
+                    desc = "Odczyt stanu, diagnostyka łącza i podgląd ośmiu komend. Bez API i dużego modelu AI. Głos tylko offline; sterowanie pozostaje ręczne.",
+                    onClick = { vm.setCopilotMode(CopilotMode.NILA_PL) },
+                )
+                CopilotModeRow(
                     selected = app.copilotMode == CopilotMode.LOCAL,
                     enabled = vm.localAiSupported,
-                    title = "Local AI (Gemma)", desc = "Everything Co-Pilot does, plus push-to-talk questions, camera vision (\"what do you see?\"), and drone-action requests (\"return home\", \"take a photo\"), all answered by on-device Gemma. No API key, no network, nothing leaves the phone.",
+                    title = "Local AI (Gemma)", desc = "On-device text and camera Q&A, advisory only. Speech recognition depends on Android. No flight commands are sent by the model.",
                     onClick = { vm.setCopilotMode(CopilotMode.LOCAL) },
                 )
                 if (!vm.localAiSupported) {
@@ -87,35 +99,49 @@ fun AiSettingsScreen(vm: FlightViewModel) {
         // mic isn't practical. Answer + thinking state are the same flows the voice path uses.
         Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Ask the Co-Pilot (typed)", color = TextSec, fontSize = 11.sp)
+                Text(if (app.copilotMode == CopilotMode.NILA_PL) "Nila — centrum kopilota" else "Ask the Co-Pilot (typed)", color = TextSec, fontSize = 11.sp)
                 val answer by vm.coPilotAnswer.collectAsState()
                 val thinking by vm.coPilotThinking.collectAsState()
                 var question by remember { mutableStateOf("") }
                 val localReady = app.copilotMode == CopilotMode.LOCAL && vm.localAiSupported
+                val nila = app.copilotMode == CopilotMode.NILA_PL
                 OutlinedTextField(
                     value = question,
                     onValueChange = { question = it },
-                    label = { Text("Type a question for the co-pilot…", fontSize = 10.sp) },
+                    label = { Text(if (nila) "Np. jaki stan? lub sprawdź połączenie" else "Type a question for the co-pilot…", fontSize = 10.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { vm.askCoPilot(question.trim()); question = "" },
-                        enabled = localReady && question.isNotBlank(),
+                        enabled = (localReady || nila) && question.isNotBlank() && !thinking,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
-                    ) { Text("Ask", color = Gold, fontSize = 12.sp) }
+                    ) { Text(if (nila) "Zapytaj Nilę" else "Ask", color = Gold, fontSize = 12.sp) }
                     // Vision: hands the current live camera frame to Gemma. Question optional — blank
                     // defaults to "what do you see?" inside the ViewModel.
-                    Button(
+                    if (!nila) Button(
                         onClick = { vm.askCoPilotVision(question.trim()); question = "" },
-                        enabled = localReady,
+                        enabled = localReady && !thinking,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
                     ) { Text("👁 What do you see?", color = Gold, fontSize = 12.sp) }
                 }
-                when {
+                if (nila) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { vm.askCoPilot("jaki stan?") }, modifier = Modifier.weight(1f)) {
+                            Text("Stan drona", fontSize = 11.sp)
+                        }
+                        OutlinedButton(onClick = { vm.askCoPilot("sprawdź połączenie") }, modifier = Modifier.weight(1f)) {
+                            Text("Diagnostyka", fontSize = 11.sp)
+                        }
+                        NilaVoiceControl(vm, Modifier.weight(1f))
+                    }
+                    Text("Tryb podglądu: Nila nie wysyła żadnych poleceń do drona. Gdy głos offline jest niedostępny, użyj tekstu.",
+                        color = TextSec, fontSize = 10.sp)
+                    if (answer.isNotBlank()) Text(answer, color = TextPri, fontSize = 12.sp, lineHeight = 16.sp)
+                } else when {
                     app.copilotMode != CopilotMode.LOCAL ->
                         Text("Select Local AI (Gemma) above to enable questions and vision.", color = TextSec, fontSize = 9.sp)
                     !vm.localAiSupported ->
@@ -222,15 +248,29 @@ fun AiSettingsScreen(vm: FlightViewModel) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("On-device (local)", color = TextSec, fontSize = 11.sp)
                 Text(
-                    "The AI co-pilot runs entirely on this phone via Gemma, no API key and nothing " +
-                    "sent to any cloud. Push-to-talk speech recognition uses the phone's own " +
-                    "on-device speech engine where available. Mission planning (Mission tab) is a " +
-                    "separate feature with its own key and is unaffected.",
+                    "Nila uses local rules and offline speech when available. Gemma inference is local; its speech recognition depends on Android. Mission planning is a separate feature.",
                     color = TextSec, fontSize = 10.sp,
                 )
             }
         }
     }
+}
+
+@Composable
+private fun NilaVoiceControl(vm: FlightViewModel, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val listening by vm.coPilotListening.collectAsState()
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    DisposableEffect(vm) { onDispose { vm.cancelCoPilotListening() } }
+    OutlinedButton(
+        modifier = modifier,
+        onClick = {
+            if (listening) vm.stopCoPilotListening()
+            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                vm.startCoPilotListening()
+            else permission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    ) { Text(if (listening) "Zakończ" else "Mów", fontSize = 11.sp) }
 }
 
 @Composable

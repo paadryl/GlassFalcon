@@ -30,6 +30,11 @@
     <!-- Voice co-pilot: push-to-talk speech input -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <queries>
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
+
     <application
         android:name=".GlassFalconApp"
         android:allowBackup="false"

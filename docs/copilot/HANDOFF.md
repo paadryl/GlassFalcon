@@ -1,6 +1,8 @@
 # Handoff dla Muse / Codex
 
-## Zadanie następne: GF-02, odczyt na Androidzie
+## GF-02 — bramka odbioru
+
+Kod integracji jest na gałęzi draft PR #1. Bieżące wyniki i ograniczenia: [GF02.md](GF02.md). Przed GF-03 zamknij kompilację i weryfikację Android/sprzętu. Poniżej historyczny zakres GF-02 do sprawdzenia.
 
 Pracuj na forku `paadryl/GlassFalcon`, na gałęzi utworzonej z aktualnego stanu po przejrzeniu GF-01. Przeczytaj ROADMAP.md oraz kod i testy `android/copilot`. Nie nadpisuj prac drugiego agenta.
 

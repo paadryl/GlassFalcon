@@ -134,7 +134,18 @@ class CopilotCoordinator(
         val confirmation = action in setOf(DroneAction.RETURN_HOME, DroneAction.TOGGLE_RECORD, DroneAction.TOGGLE_LANDING_LIGHT)
         return CopilotReply.Preview(
             action, confirmation,
-            snapshot.label() + "Rozpoznano: ${action.name}. Tryb podglądu; nie wysłano polecenia do drona."
+            snapshot.label() + "Rozpoznano: ${action.polishLabel()}. Tryb podglądu; nie wysłano polecenia do drona."
         )
     }
+}
+
+private fun DroneAction.polishLabel(): String = when (this) {
+    DroneAction.RETURN_HOME -> "powrót do HOME"
+    DroneAction.TAKE_PHOTO -> "zdjęcie"
+    DroneAction.TOGGLE_RECORD -> "przełączenie nagrywania"
+    DroneAction.TOGGLE_LANDING_LIGHT -> "przełączenie dolnego światła"
+    DroneAction.ZOOM_IN -> "przybliżenie"
+    DroneAction.ZOOM_OUT -> "oddalenie"
+    DroneAction.CENTER_GIMBAL -> "wycentrowanie gimbala"
+    DroneAction.STATUS_REPORT -> "stan drona"
 }

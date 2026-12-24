@@ -60,6 +60,8 @@ class VoiceAnnouncer(context: Context) {
 
     @Volatile private var ready = false
     private var tts: TextToSpeech? = null
+    @Volatile var beforeSpeech: (() -> Unit)? = null
+    fun isSpeaking() = tts?.isSpeaking == true
 
     // Speech rate/pitch, persisted. Default rate is slightly brisk, a busy pilot wants callouts
     // to land fast, not drawl.
@@ -130,6 +132,7 @@ class VoiceAnnouncer(context: Context) {
     /** Speak a sample line so the pilot can hear the current voice/rate while tuning. */
     fun preview() {
         if (!ready) return
+        beforeSpeech?.invoke()
         runCatching { tts?.speak("Glass Falcon co-pilot. Battery 82 percent, wind 4 gusting 7, altitude 60 meters.", TextToSpeech.QUEUE_FLUSH, null, "preview") }
     }
 
@@ -138,6 +141,7 @@ class VoiceAnnouncer(context: Context) {
      *  queueing after the current utterance, for time-critical safety callouts. */
     fun announce(category: AnnounceCategory, text: String, urgent: Boolean = false) {
         if (!enabled || !ready || !categoryEnabled(category)) return
+        beforeSpeech?.invoke()
         val mode = if (urgent) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         runCatching { tts?.speak(text, mode, null, text.hashCode().toString()) }
     }
@@ -166,6 +170,7 @@ class VoiceAnnouncer(context: Context) {
      *  master switch). */
     fun speakStatus(text: String) {
         if (!enabled || !ready) return
+        beforeSpeech?.invoke()
         runCatching { tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, text.hashCode().toString()) }
     }
 
