@@ -116,6 +116,7 @@ android {
 dependencies {
     // Glass Falcon SDK — DUML protocol, telemetry, mission logic (AAR module)
     implementation(project(":sdk"))
+    implementation(project(":copilot"))
 
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2024.04.01")
@@ -156,8 +157,8 @@ dependencies {
     // blur fallback below that — our minSdk 26 still renders fine, just without the blur).
     implementation("dev.chrisbanes.haze:haze:0.7.3")
 
-    // On-device Gemma (MediaPipe LLM Inference) — the ONLY co-pilot backend: text Q&A, drone
-    // actions, and multimodal camera vision, all local, no API key, no network at inference time.
+    // On-device Gemma (MediaPipe LLM Inference) — optional advisory backend: text Q&A
+    // and multimodal camera vision, all local, no API key, no network at inference time.
     // Gated at runtime by DeviceCapability + whether the .task model (GemmaModelManager) has been
     // downloaded. Gemma 3n is multimodal, so this same dep serves the vision path too.
     implementation("com.google.mediapipe:tasks-genai:0.10.29")

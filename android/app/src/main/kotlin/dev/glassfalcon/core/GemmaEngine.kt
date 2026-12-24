@@ -18,7 +18,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * On-device Gemma via the MediaPipe LLM Inference API (`com.google.mediapipe:tasks-genai`). This is
- * the ONLY co-pilot backend, no cloud, no API key, no network at inference time: the model weights
+ * an optional advisory backend, no cloud, no API key, no network at inference time: the model weights
  * ([GemmaModelManager]) are loaded from local storage and every question is answered on-device.
  *
  * Gemma 3n is multimodal, so the same engine serves both the text co-pilot ([ask]) and the camera
@@ -30,10 +30,7 @@ import kotlinx.coroutines.withContext
  * unrelated questions.
  */
 object GemmaEngine {
-    // The action set the co-pilot can trigger. Deliberately NON-flight-path-critical (no takeoff,
-    // land, or movement via voice) except RETURN_HOME, the one safe "get out of trouble" command.
-    // Camera/gimbal/zoom + light are all reversible and safe to hand to the model. This is prompt-
-    // engineered tool use: the model emits a bare "ACTION: <NAME>" line and [parseAction] reads it.
+    // Legacy action-token vocabulary retained only for detection and rejection in the UI.
     enum class DroneAction {
         RETURN_HOME, TAKE_PHOTO, TOGGLE_RECORD, TOGGLE_LANDING_LIGHT,
         ZOOM_IN, ZOOM_OUT, CENTER_GIMBAL, STATUS_REPORT,
@@ -100,14 +97,12 @@ object GemmaEngine {
             .setTemperature(0.6f)
             .build()
 
-    // Same system prompt + action contract the co-pilot has always used, so behaviour is unchanged
-    // apart from the model now being local Gemma. The vision variant adds a single line telling the
-    // model it's looking at a live camera frame.
+    // Advisory prompt only. The vision variant adds a camera observation request.
     private fun buildPrompt(question: String, flightContext: String, vision: Boolean): String = buildString {
-        appendLine("You are GlassFalcon's on-device flight co-pilot for a DJI Mavic 2. You have intimate, live awareness of the aircraft's condition AND the current weather (wind, gusts, temperature, precipitation, cloud, visibility, conditions). Be concise, warm, and safety-first, one or two short sentences. If the aircraft is in a risky state (low battery, high wind or gusts near/over the ~10.7m/s rating, precipitation, poor visibility, storms, obstacle, weak GPS), proactively say so and, when the weather is marginal, recommend landing or holding. Reason about the weather like a pilot: gusts matter more than sustained wind, cold drains the battery faster, and rain/fog is a no-fly.")
-        if (vision) appendLine("You are also looking at a live frame from the aircraft's downward/forward camera. Answer from what you actually see, and call out anything a pilot should know about: people, vehicles, animals, water, wires, obstacles, or a clear landing spot.")
-        appendLine("Live aircraft state: $flightContext")
-        appendLine("If the pilot's request clearly maps to one of these actions, reply with ONLY the single line 'ACTION: <NAME>', using exactly one of: RETURN_HOME, TAKE_PHOTO, TOGGLE_RECORD, TOGGLE_LANDING_LIGHT, ZOOM_IN, ZOOM_OUT, CENTER_GIMBAL, STATUS_REPORT. Use STATUS_REPORT when the pilot asks for a status, report, read-out, or 'how are we doing'. Otherwise just answer conversationally.")
+        appendLine("You are GlassFalcon’s advisory text assistant for a DJI Mavic 2. Answer briefly and distinguish the received snapshot from unknown information. Never declare a flight safe or claim to know weather, obstacles, readiness, or location from missing data.")
+        if (vision) appendLine("You are looking at one camera image, which may be old or incomplete. Describe visible objects with uncertainty. Never infer clear airspace or a safe landing spot from the image.")
+        appendLine("Received telemetry snapshot (may be unavailable): $flightContext")
+        appendLine("You are advisory only. Never claim to execute a command. Do not output an ACTION token. State uncertainty and do not infer missing telemetry; direct the pilot to manual controls for actions.")
         appendLine("Pilot: $question")
     }
 

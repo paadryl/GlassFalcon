@@ -132,6 +132,8 @@ data class DumlFrame(
     val payload: ByteArray,
     val isAck: Boolean,
     val raw: ByteArray,
+    // RX provenance; standalone parsed/replayed packets have no live connection identity.
+    val connectionGeneration: Long = -1,
 )
 
 fun parseFrame(buf: ByteArray, offset: Int = 0): Pair<DumlFrame?, Int> {
@@ -200,6 +202,8 @@ class DumlConnection {
 
     @Volatile var transport = Transport.NONE; private set
     val isConnected get() = transport != Transport.NONE
+    private val rxGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    val connectionGeneration get() = rxGeneration.get()
 
     // Raw-stream capture sink (matches the `dd if=/dev/usb_accessory` format tools/usb_capture.py
     // expects): every chunk read off the wire, before any DUML parsing, so a bench-test session
@@ -231,13 +235,16 @@ class DumlConnection {
 
     fun connectTcp(host: String, port: Int = 10000) {
         disconnect()
+        val generation = connectionGeneration
         Thread {
             try {
-                val s = Socket(host, port).also { socket = it }
+                val s = Socket(host, port)
+                if (generation != connectionGeneration) { s.close(); return@Thread }
+                socket = s
                 transport = Transport.TCP
-                rxLoopTcp(s)
+                rxLoopTcp(s, generation)
             } catch (_: Exception) {
-                transport = Transport.NONE
+                if (generation == connectionGeneration) transport = Transport.NONE
             }
         }.apply { isDaemon = true; name = "duml-tcp-rx"; start() }
     }
@@ -246,6 +253,7 @@ class DumlConnection {
 
     fun connectUsb(device: UsbDevice, manager: UsbManager): Boolean {
         disconnect()
+        val generation = connectionGeneration
 
         // Find CDC Data interface (class 0x0A) with bulk IN + bulk OUT endpoints.
         // Interface 0 is typically CDC Communications (control), interface 1 is CDC Data.
@@ -293,7 +301,7 @@ class DumlConnection {
         transport = Transport.USB
 
         Thread {
-            rxLoopUsb(conn, epIn!!)
+            rxLoopUsb(conn, epIn!!, generation)
         }.apply { isDaemon = true; name = "duml-usb-rx"; start() }
 
         return true
@@ -303,11 +311,12 @@ class DumlConnection {
 
     fun connectAccessory(accessory: UsbAccessory, manager: UsbManager): Boolean {
         disconnect()
+        val generation = connectionGeneration
         val pfd = manager.openAccessory(accessory) ?: return false
         aoaPfd = pfd
         aoaOut = FileOutputStream(pfd.fileDescriptor)
         transport = Transport.AOA
-        Thread { rxLoopAoa(pfd) }.apply { isDaemon = true; name = "duml-aoa-rx"; start() }
+        Thread { rxLoopAoa(pfd, generation) }.apply { isDaemon = true; name = "duml-aoa-rx"; start() }
         return true
     }
 
@@ -378,6 +387,7 @@ class DumlConnection {
 
     fun disconnect() {
         transport = Transport.NONE
+        rxGeneration.incrementAndGet()
         socket?.close(); socket = null
         usbConn?.close(); usbConn = null; usbIn = null; usbOut = null
         aoaOut?.close(); aoaOut = null
@@ -386,67 +396,72 @@ class DumlConnection {
 
     // ── RX loops ─────────────────────────────────────────────────────────────
 
-    private fun dispatchAcc(acc: ByteArray): ByteArray {
+    private fun dispatchAcc(acc: ByteArray, generation: Long): ByteArray {
         var off = 0
         while (off < acc.size) {
             val (frame, consumed) = parseFrame(acc, off)
             if (consumed == 0) break
             off += maxOf(consumed, 1)
-            frame?.let { f -> listeners.forEach { it(f) } }
+            frame?.let { f ->
+                if (generation == connectionGeneration) {
+                    val live = f.copy(connectionGeneration = generation)
+                    listeners.forEach { it(live) }
+                }
+            }
         }
         return if (off > 0) acc.copyOfRange(off, acc.size) else acc
     }
 
-    private fun rxLoopTcp(s: Socket) {
+    private fun rxLoopTcp(s: Socket, generation: Long) {
         val buf = ByteArray(4096)
         var acc = byteArrayOf()
         try {
             val input = s.inputStream
-            while (transport == Transport.TCP) {
+            while (generation == connectionGeneration && transport == Transport.TCP) {
                 val n = input.read(buf)
                 if (n < 0) break
                 capture(buf, n)
                 acc += buf.copyOf(n)
-                acc = dispatchAcc(acc)
+                acc = dispatchAcc(acc, generation)
             }
         } catch (_: Exception) {}
-        if (transport == Transport.TCP) transport = Transport.NONE
+        if (generation == connectionGeneration && transport == Transport.TCP) transport = Transport.NONE
     }
 
-    private fun rxLoopUsb(conn: UsbDeviceConnection, epIn: UsbEndpoint) {
+    private fun rxLoopUsb(conn: UsbDeviceConnection, epIn: UsbEndpoint, generation: Long) {
         val buf = ByteArray(epIn.maxPacketSize.coerceAtLeast(512))
         var acc = byteArrayOf()
         try {
-            while (transport == Transport.USB) {
+            while (generation == connectionGeneration && transport == Transport.USB) {
                 val n = conn.bulkTransfer(epIn, buf, buf.size, 100)
                 if (n < 0) continue  // timeout, retry
                 capture(buf, n)
                 acc += buf.copyOf(n)
-                acc = dispatchAcc(acc)
+                acc = dispatchAcc(acc, generation)
             }
         } catch (_: Exception) {}
-        if (transport == Transport.USB) transport = Transport.NONE
+        if (generation == connectionGeneration && transport == Transport.USB) transport = Transport.NONE
     }
 
-    private fun rxLoopAoa(pfd: ParcelFileDescriptor) {
+    private fun rxLoopAoa(pfd: ParcelFileDescriptor, generation: Long) {
         val buf = ByteArray(16384)
         var acc = byteArrayOf()
         try {
             val input = FileInputStream(pfd.fileDescriptor)
-            while (transport == Transport.AOA) {
+            while (generation == connectionGeneration && transport == Transport.AOA) {
                 val n = input.read(buf)
                 if (n < 0) break
                 capture(buf, n)
                 acc += buf.copyOf(n)
-                acc = dispatchAoaAcc(acc)
+                acc = dispatchAoaAcc(acc, generation)
             }
         } catch (_: Exception) {}
-        if (transport == Transport.AOA) transport = Transport.NONE
+        if (generation == connectionGeneration && transport == Transport.AOA) transport = Transport.NONE
     }
 
     // Parse 55cc outer frames; dispatch DUML inner frames from 4957 payloads.
     // 4a57 (video) frames are silently consumed, video pipeline is separate.
-    private fun dispatchAoaAcc(acc: ByteArray): ByteArray {
+    private fun dispatchAoaAcc(acc: ByteArray, generation: Long): ByteArray {
         var i = 0
         while (i + 8 <= acc.size) {
             if (acc[i] == 0x55.toByte() && acc[i + 1] == 0xcc.toByte()) {
@@ -463,7 +478,7 @@ class DumlConnection {
                     if (i + 8 + len > acc.size) break  // wait for more data
                     val payload = acc.copyOfRange(i + 8, i + 8 + len)
                     if (tagL == 0x49.toByte()) {
-                        dispatchAcc(payload)
+                        dispatchAcc(payload, generation)
                     } else {
                         videoListeners.forEach { it(payload) }
                     }

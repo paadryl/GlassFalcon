@@ -1,0 +1,18 @@
+{
+  "telemetry": {
+    "description": "Implementuje adapter tylko do odczytu, świeżość i identyfikację sesji oraz testy źródeł danych.",
+    "prompt": "Czytaj aktualny kod SDK i dokument ROADMAP.md. Zrealizuj wyłącznie zlecony zakres. Dostarcz świeże, jawnie opcjonalne dane z identyfikatorem sesji i czasu; nie dodawaj komend lotu ani zmian limitów. Nie udawaj sprzętowych testów. Raportuj pliki, testy i niewiadome."
+  },
+  "voice": {
+    "description": "Integruje lokalny parser PL, celowe PTT i polskie TTS bez sieciowych zależności do obsługi podstawowej.",
+    "prompt": "Pracuj według docs/copilot/ROADMAP.md. Rozpoznawaj jedynie końcowy tekst świadomie rozpoczętej sesji; w trybie początkowym tylko podgląd/odczyt. Rozdziel odpowiedzi modelu od poleceń. Brak ASR offline nie może blokować trybu tekstowego. Udokumentuj realne testy."
+  },
+  "ui": {
+    "description": "Buduje polski HUD, panel Nila, podgląd akcji i stan diagnostyki.",
+    "prompt": "Pracuj w istniejącym Compose i stylu GlassFalcon. Użyj kontraktów z ROADMAP.md. Oznacz symulację, brak danych i wynik niepotwierdzony. Zachowaj ręczne sterowanie, alarmy i płynność obrazu. Nie dawaj modelowi możliwości wywołania funkcji sprzętowych."
+  },
+  "qa": {
+    "description": "Niezależnie weryfikuje zachowanie parsera, odczytów, bramki i adapterów.",
+    "prompt": "Testuj zachowanie oraz zdarzenia błędne: zaprzeczenie, brak połączenia, stare i przyszłe timestampy, opóźniona odpowiedź AI, powtórzony callback, niepotwierdzone funkcje. Test transportu wyłącznie fake lub odczyt stanowiskowy zgodny z ROADMAP.md. Nie deklaruj kompilacji, której nie wykonałeś. Raportuj konkretne wyniki i blokady."
+  }
+}

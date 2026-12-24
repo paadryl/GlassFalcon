@@ -811,7 +811,7 @@ fun MainScreen(vm: FlightViewModel, onOpenSettings: () -> Unit) {
                 else -> TakeoffPill(enabled = droneLinked, hazeState = hazeState) { showTakeoffModal = true }
             }
 
-            if (app.copilotMode == CopilotMode.LOCAL) CoPilotPttButton(vm, hazeState)
+            if (app.copilotMode == CopilotMode.LOCAL || app.copilotMode == CopilotMode.NILA_PL) CoPilotPttButton(vm, hazeState)
         }
 
         // ── Map / RTH / Menu cluster, bunched together right against the compass instead of
@@ -1235,6 +1235,9 @@ private fun TakeoffPill(enabled: Boolean, hazeState: HazeState? = null, onClick:
 @Composable
 private fun CoPilotPttButton(vm: FlightViewModel, hazeState: HazeState? = null) {
     val context = LocalContext.current
+    val app by vm.app.collectAsState()
+    val pl = app.copilotMode == CopilotMode.NILA_PL
+    DisposableEffect(vm, app.copilotMode) { onDispose { vm.cancelCoPilotListening() } }
     var micGranted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
     }
@@ -1248,8 +1251,8 @@ private fun CoPilotPttButton(vm: FlightViewModel, hazeState: HazeState? = null) 
         // Transcript/answer pill, floats above the mic button so it never gets clipped by
         // the bottom edge, only shown while there's something to show.
         val message = when {
-            listening -> transcript.ifBlank { "Listening…" }
-            thinking -> "Thinking…"
+            listening -> transcript.ifBlank { if (pl) "Nila słucha…" else "Listening…" }
+            thinking -> if (pl) "Nila analizuje…" else "Thinking…"
             answer.isNotBlank() -> answer
             else -> null
         }
@@ -1277,8 +1280,12 @@ private fun CoPilotPttButton(vm: FlightViewModel, hazeState: HazeState? = null) 
                             return@detectTapGestures
                         }
                         vm.startCoPilotListening()
-                        tryAwaitRelease()
-                        vm.stopCoPilotListening()
+                        try {
+                            if (tryAwaitRelease()) vm.stopCoPilotListening() else vm.cancelCoPilotListening()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            vm.cancelCoPilotListening()
+                            throw e
+                        }
                     })
                 },
             contentAlignment = Alignment.Center,
