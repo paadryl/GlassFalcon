@@ -91,6 +91,44 @@ class LiveTelemetryTest {
         t.accept(1, 1002, 13, 2, p.also { it[20] = 0 })
         assertNull(snapshot(now = 1002).batteryPercent)
     }
+    @Test fun linkDiagnosticsDistinguishTransportAircraftAndTelemetryAge() {
+        assertEquals(LinkObservation(LinkState.WAITING_FOR_OSD), snapshot().link)
+        assertEquals(LinkObservation(LinkState.TRANSPORT_CLOSED), snapshot(connected = false).link)
+        assertEquals(LinkObservation(LinkState.SIMULATION), snapshot(sim = true).link)
+        receive(1, 1000)
+        assertEquals(LinkObservation(LinkState.LIVE_OSD, 0), snapshot().link)
+        assertEquals(LinkObservation(LinkState.LIVE_OSD, 3000), snapshot(now = 4000).link)
+        assertEquals(LinkObservation(LinkState.STALE_OSD, 3001), snapshot(now = 4001).link)
+        assertNull(snapshot(now = 4001).batteryPercent)
+        assertEquals(LinkObservation(LinkState.CLOCK_MISMATCH), snapshot(now = 999).link)
+        assertEquals(LinkObservation(LinkState.WAITING_FOR_OSD), snapshot(epoch = 2).link)
+    }
+    @Test fun staleOsdAgeSurvivesUnrelatedFrameButNotReconnect() {
+        receive(1, 1000)
+        t.accept(1, 5000, 0x0d, 0x02, ByteArray(21))
+        assertEquals(LinkObservation(LinkState.STALE_OSD, 4000), snapshot(now = 5000).link)
+        assertEquals(LinkObservation(LinkState.WAITING_FOR_OSD), snapshot(epoch = 2, now = 5000).link)
+        receive(2, 5001, osd(30))
+        assertEquals(LinkObservation(LinkState.LIVE_OSD, 0), snapshot(epoch = 2, now = 5001).link)
+        assertNull(snapshot(epoch = 2, now = 5001).batteryPercent)
+    }
+    @Test fun diagnosisShowsMissingHomeAndStaleOsdWithoutFlightReadiness() {
+        receive(1, 1000)
+        val agent = DiagnosticAgent()
+        val live = agent.inspect(snapshot(), 1000).text
+        assertTrue(live.contains("wiek: 0 ms"))
+        assertTrue(live.contains("Brak aktualnego odczytu odległości od HOME"))
+        assertTrue(live.contains("Brak aktualnego odczytu ostrzeżeń"))
+        val stale = agent.inspect(snapshot(now = 4001), 4001).text
+        assertTrue(stale.contains("odczyt OSD nieaktualny"))
+        assertTrue(stale.contains("3001 ms"))
+        assertFalse(stale.contains("Bateria: aktualny"))
+        assertTrue(stale.contains("nie stanowi decyzji o gotowości do lotu"))
+        val sim = agent.inspect(snapshot(sim = true), 1000).text
+        assertTrue(sim.startsWith("SYMULACJA."))
+        assertTrue(sim.contains("nie sprawdzono fizycznego drona"))
+        assertFalse(sim.contains("kabel USB"))
+    }
     @Test fun outOfOrderFramesCannotOverwrite() {
         receive(1, 2000)
         receive(1, 1000, osd(battery = 90))

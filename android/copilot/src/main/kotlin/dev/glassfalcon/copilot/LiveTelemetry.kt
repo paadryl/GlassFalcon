@@ -13,6 +13,8 @@ class LiveTelemetry(private val maxAgeMs: Long = 3_000) {
     init { require(maxAgeMs > 0) }
     private var generation = -1L
     private var osdAt: Long? = null
+    // Remember only the most recent validated OSD timestamp in this connection for diagnostics.
+    private var lastOsdAt: Long? = null
     private var battery: Reading<Int>? = null
     private var altitude: Reading<Double>? = null
     private var speed: Reading<Double>? = null
@@ -26,7 +28,7 @@ class LiveTelemetry(private val maxAgeMs: Long = 3_000) {
     @Synchronized
     fun accept(epoch: Long, now: Long, cmdSet: Int, cmdId: Int, payload: ByteArray) {
         if (epoch < 0 || epoch < generation || now < 0) return
-        if (epoch != generation) { clear(); generation = epoch; lastAt = -1 }
+        if (epoch != generation) { clear(); generation = epoch; lastAt = -1; lastOsdAt = null }
         if (now < lastAt) return
         lastAt = now
         // Never carry readings through loss of the aircraft stream, even on the same USB link.
@@ -34,6 +36,7 @@ class LiveTelemetry(private val maxAgeMs: Long = 3_000) {
         when {
             cmdSet == 0x03 && cmdId == 0x43 && payload.size >= 30 -> {
                 osdAt = now
+                lastOsdAt = now
                 val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
                 altitude = reading(bb.getShort(16) * 0.1, now)
                 val vx = bb.getShort(18) * 0.1
@@ -52,11 +55,20 @@ class LiveTelemetry(private val maxAgeMs: Long = 3_000) {
 
     @Synchronized
     fun snapshot(epoch: Long, now: Long, transportConnected: Boolean, simulation: Boolean): FlightSnapshot {
-        if (simulation) return FlightSnapshot("simulation", false, DataSource.SIMULATION)
-        if (!transportConnected || epoch != generation || !fresh(osdAt, now))
-            return FlightSnapshot("rx-$epoch", false, DataSource.LIVE)
+        if (simulation) return FlightSnapshot("simulation", false, DataSource.SIMULATION,
+            link = LinkObservation(LinkState.SIMULATION))
+        fun unavailable(state: LinkState, age: Long? = null) =
+            FlightSnapshot("rx-$epoch", false, DataSource.LIVE, link = LinkObservation(state, age))
+        if (!transportConnected) return unavailable(LinkState.TRANSPORT_CLOSED)
+        if (now < 0) return unavailable(LinkState.CLOCK_MISMATCH)
+        if (epoch != generation) return unavailable(LinkState.WAITING_FOR_OSD)
+        val last = lastOsdAt ?: return unavailable(LinkState.WAITING_FOR_OSD)
+        if (now < last || now < lastAt) return unavailable(LinkState.CLOCK_MISMATCH)
+        val age = now - last
+        if (!fresh(osdAt, now)) return unavailable(LinkState.STALE_OSD, age)
         // HOME and complete warning coverage have not been verified. Leave them unavailable.
         return FlightSnapshot(session(), true, DataSource.LIVE,
-            batteryPercent = battery, relativeAltitudeM = altitude, speedMps = speed, gpsSatellites = satellites)
+            batteryPercent = battery, relativeAltitudeM = altitude, speedMps = speed, gpsSatellites = satellites,
+            link = LinkObservation(LinkState.LIVE_OSD, age))
     }
 }

@@ -8,6 +8,10 @@ data class Reading<T>(val value: T, val receivedAtMs: Long, val sessionId: Strin
 
 enum class DataSource { LIVE, SIMULATION }
 
+/** Observed transport/aircraft telemetry status, not a flight-readiness decision. */
+enum class LinkState { SIMULATION, TRANSPORT_CLOSED, WAITING_FOR_OSD, STALE_OSD, CLOCK_MISMATCH, LIVE_OSD }
+data class LinkObservation(val state: LinkState, val osdAgeMs: Long? = null)
+
 data class FlightSnapshot(
     val sessionId: String,
     val connected: Boolean,
@@ -18,6 +22,7 @@ data class FlightSnapshot(
     val gpsSatellites: Reading<Int>? = null,
     val distanceToHomeM: Reading<Double>? = null,
     val warnings: Reading<List<String>>? = null,
+    val link: LinkObservation? = null,
 ) {
     init { require(sessionId.isNotBlank()) }
 }
@@ -74,23 +79,43 @@ class FlightStatusAgent(private val freshness: FreshnessPolicy = FreshnessPolicy
 
 class DiagnosticAgent(private val freshness: FreshnessPolicy = FreshnessPolicy()) {
     fun inspect(snapshot: FlightSnapshot, nowMs: Long): CopilotReply.Diagnosis {
-        val prefix = snapshot.label()
-        val text = if (!snapshot.connected) {
-            "Brak połączenia z dronem. Na ziemi sprawdź zasilanie, kabel USB i uprawnienia."
-        } else {
-            val warnings = freshness.read(snapshot, snapshot.warnings, nowMs)
-            val battery = freshness.read(snapshot, snapshot.batteryPercent, nowMs)?.takeIf { it in 0..100 }
-            val gps = freshness.read(snapshot, snapshot.gpsSatellites, nowMs)?.takeIf { it >= 0 }
-            buildList {
-                if (battery == null) add("Brak aktualnego odczytu baterii")
-                if (gps == null) add("Brak aktualnego odczytu liczby satelitów")
+        val link = snapshot.link
+        val linkText = when (link?.state) {
+            LinkState.SIMULATION -> "Tryb symulacji: nie sprawdzono fizycznego drona"
+            LinkState.TRANSPORT_CLOSED -> "Brak aktywnego połączenia aplikacji z transportem"
+            LinkState.WAITING_FOR_OSD -> "Transport otwarty, brak potwierdzonego odczytu OSD w bieżącej sesji"
+            LinkState.STALE_OSD -> "Transport otwarty, odczyt OSD nieaktualny" +
+                (link?.osdAgeMs?.let { " (wiek: $it ms)" } ?: "")
+            LinkState.CLOCK_MISMATCH -> "Nieprawidłowy czas odczytu; dane niedostępne"
+            LinkState.LIVE_OSD -> "Odebrano bieżącą telemetrię OSD" +
+                (link?.osdAgeMs?.let { " (wiek: $it ms)" } ?: "")
+            null -> if (snapshot.connected) "Połączenie zgłoszone przez adapter" else "Brak połączenia z dronem"
+        }
+        val text = buildList {
+            add(linkText)
+            if (!snapshot.connected) {
+                add("Brak aktualnych danych telemetrycznych")
+                if (snapshot.source == DataSource.LIVE)
+                    add("Na ziemi sprawdź zasilanie, kabel USB i uprawnienia")
+            } else {
+                val battery = freshness.read(snapshot, snapshot.batteryPercent, nowMs)?.takeIf { it in 0..100 }
+                val altitude = freshness.read(snapshot, snapshot.relativeAltitudeM, nowMs)?.takeIf { it.isFinite() }
+                val speed = freshness.read(snapshot, snapshot.speedMps, nowMs)?.takeIf { it.isFinite() && it >= 0 }
+                val gps = freshness.read(snapshot, snapshot.gpsSatellites, nowMs)?.takeIf { it >= 0 }
+                val home = freshness.read(snapshot, snapshot.distanceToHomeM, nowMs)?.takeIf { it.isFinite() && it >= 0 }
+                val warnings = freshness.read(snapshot, snapshot.warnings, nowMs)
+                if (battery == null) add("Brak aktualnego odczytu baterii") else add("Bateria: aktualny odczyt")
+                if (gps == null) add("Brak aktualnego odczytu liczby satelitów") else add("Satelity: aktualny odczyt")
+                if (altitude == null) add("Brak aktualnego odczytu wysokości względnej")
+                if (speed == null) add("Brak aktualnego odczytu prędkości")
+                if (home == null) add("Brak aktualnego odczytu odległości od HOME")
                 if (warnings == null) add("Brak aktualnego odczytu ostrzeżeń")
                 else if (warnings.isNotEmpty()) add("Ostrzeżenia z telemetrii: " + warnings.joinToString("; "))
-                if (isEmpty()) add("Odczyty baterii, satelitów i ostrzeżeń są aktualne; brak zgłoszonych ostrzeżeń")
-                add("Ten raport nie stanowi decyzji o gotowości do lotu")
-            }.joinToString(". ") + "."
-        }
-        return CopilotReply.Diagnosis(prefix + text)
+                else add("Brak zgłoszonych ostrzeżeń w otrzymanych danych")
+            }
+            add("Ten raport nie stanowi decyzji o gotowości do lotu")
+        }.joinToString(". ") + "."
+        return CopilotReply.Diagnosis(snapshot.label() + text)
     }
 }
 
