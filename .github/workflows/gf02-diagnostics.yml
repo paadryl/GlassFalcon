@@ -24,3 +24,32 @@ jobs:
       - name: Verify Kotlin tests and Android debug build
         working-directory: android
         run: bash gradlew :copilot:test :app:assembleDebug -PpublicRelease=true --no-daemon
+      - name: Prepare and verify beta APK
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find android/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          mkdir -p "${RUNNER_TEMP}/glassfalcon-beta"
+          apk="${RUNNER_TEMP}/glassfalcon-beta/GlassFalcon-Nila-GF02.1-beta.apk"
+          cp "${apks[0]}" "$apk"
+          unzip -tq "$apk"
+          unzip -Z1 "$apk" > "${RUNNER_TEMP}/glassfalcon-apk-contents.txt"
+          if grep -Eq '(^|/)activation_token\.bin$' "${RUNNER_TEMP}/glassfalcon-apk-contents.txt"; then
+            echo "Private activation asset found; refusing upload."
+            exit 1
+          fi
+          signer="$(find "${ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -x "$signer"
+          "$signer" verify --verbose "$apk"
+          sha256sum "$apk"
+      - name: Upload beta APK for owner's bench test
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassFalcon-Nila-GF02.1-beta
+          path: ${{ runner.temp }}/glassfalcon-beta/GlassFalcon-Nila-GF02.1-beta.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
